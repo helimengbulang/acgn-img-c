@@ -2,47 +2,68 @@ name: bake
 on:
   workflow_dispatch:
     inputs:
-      part: { required: false, default: "0" }
-      w:    { required: false, default: "180" }
-      q:    { required: false, default: "72" }
-      par:  { required: false, default: "32" }
-permissions:
-  contents: write
+      from: { description: "from id", required: false, default: "0" }
+      to: { description: "to id", required: false, default: "221445" }
+      w: { description: "width", required: false, default: "180" }
+      q: { description: "quality", required: false, default: "72" }
+      par: { description: "parallel", required: false, default: "32" }
+      part: { description: "part 0/1/2", required: false, default: "0" }
 jobs:
   bake:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: prepare
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq webp
-          mkdir -p t
-          touch .nojekyll
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq webp
       - name: fetch
         env:
-          PART: ${{ inputs.part }}
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
           W: ${{ inputs.w }}
           Q: ${{ inputs.q }}
           PAR: ${{ inputs.par }}
+          PART: ${{ inputs.part }}
         run: |
-          date -u
-          for start in $(seq 0 12000 240000); do
-            end=$((start+12000))
-            seq $start $end | xargs -P "$PAR" -I{} bash -c '
-              id={}
+          set -u
+          git config user.name baker
+          git config user.email baker@users.noreply.github.com
+          touch .nojekyll
+          mkdir -p t
+          step=2000
+          start=$FROM
+          while [ "$start" -lt "$TO" ]; do
+            end=$((start+step))
+            [ "$end" -gt "$TO" ] && end=$TO
+            echo "CHUNK $start-$end"
+            seq "$start" "$end" | xargs -P "$PAR" -I{} sh -c '
+              id=$1
               [ $((id % 3)) -eq "$PART" ] || exit 0
-              f=t/$id.webp
-              [ -s "$f" ] && exit 0
-              curl -sSL -m 25 -o /tmp/$id.jpg "https://api.bgm.tv/v0/characters/$id/image?type=medium" || exit 0
-              cwebp -quiet -q "$Q" -resize "$W" 0 /tmp/$id.jpg -o "$f" >/dev/null 2>&1 || true
-              rm -f /tmp/$id.jpg
-            '
-            git add -A t
-            if git diff --cached --quiet; then echo "CHUNK $start empty"; continue; fi
-            git -c user.name=acgn-bot -c user.email=bot@local commit -qm "bake $start-$end"
-            git push -q || git push -q || echo PUSH_FAIL
-            echo "CHUNK $start files=$(ls t | wc -l) at $(date -u +%H:%M:%S)"
+              [ -f "t/$id.webp" ] && exit 0
+              f="/tmp/$id.jpg"
+              curl -sSL -m 25 -o "$f" "https://api.bgm.tv/v0/characters/$id/image?type=medium" || exit 0
+              [ -s "$f" ] || exit 0
+              cwebp -quiet -q "$Q" -resize "$W" 0 "$f" -o "t/$id.webp" 2>/dev/null || true
+              rm -f "$f"
+            ' sh {} || true
+            git add -A t .nojekyll
+            if git diff-index --quiet HEAD --; then
+              echo "NOCHANGE $start-$end"
+            else
+              git commit -q -m "bake $start-$end"
+              ok=0
+              for k in 1 2 3 4 5 6; do
+                git pull --rebase --autostash origin main >/dev/null 2>&1 || true
+                if git push origin HEAD:main >/dev/null 2>&1; then ok=1; break; fi
+                sleep 6
+              done
+              echo "PUSH $start-$end ok=$ok"
+            fi
+            echo "CHUNK_DONE $start-$end files=$(ls t | wc -l) at $(date -u +%H:%M:%S)"
+            start=$end
           done
-          echo "ALL DONE files=$(ls t | wc -l)"
+          echo ALL_CHUNKS_DONE
